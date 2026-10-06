@@ -624,11 +624,307 @@ void * dng_xmp_sdk::GetPrivateMeta ()
 						   
 /******************************************************************************/
 
+// BEGIN GOOGLE MODIFICATION
+// Validate maximum XML element nesting depth to prevent stack exhaustion during
+// recursive RDF metadata parsing (b/546521088).
+//
+// In XMPCore (external/XMP-Toolkit-SDK), ExpatAdapter parses the XML into an XML_Node
+// tree (external/XMP-Toolkit-SDK/XMPCore/source/ExpatAdapter.cpp). In debug builds,
+// ExpatAdapter tracks element nesting depth using thiz->elemNesting (incremented in
+// StartElementHandler, decremented in EndElementHandler). However, ExpatAdapter does
+// not enforce a maximum nesting depth. Later, XMPMeta::ProcessRDF recursively traverses
+// the XML_Node tree in XMPCore/source/ParseRDF.cpp using native C++ function calls
+// (RDF_NodeElement, RDF_PropertyElement, etc.), causing a stack overflow (SIGSEGV)
+// when encountering pathologically nested elements.
+//
+// To protect against this vulnerability before parsing, ValidateXMLNestingDepth
+// pre-scans the raw buffer. The encoding determination and byte count interpretation
+// below match Adobe XMPCore's DetermineInputEncoding() in
+// external/XMP-Toolkit-SDK/XMPCore/source/XMPMeta-Parse.cpp:781.
+
+// Matches DetermineInputEncoding() in external/XMP-Toolkit-SDK/XMPCore/source/XMPMeta-Parse.cpp:781
+static XMP_OptionBits DetermineInputEncoding (const uint8 *buffer, uint32 length)
+	{
+
+	if (length < 2) return kXMP_EncodeUTF8;
+
+	const uint8 *uniChar = buffer;
+
+	if (uniChar [0] == 0)
+		{
+		// 00 nn -- -- - Big endian UTF-16
+		// 00 00 00 nn - Big endian UTF-32
+		// 00 00 FE FF - Big endian UTF-32
+		if ((length < 4) || (uniChar [1] != 0)) return kXMP_EncodeUTF16Big;
+		return kXMP_EncodeUTF32Big;
+		}
+	else if (uniChar [0] < 0x80)
+		{
+		// nn mm -- -- - UTF-8
+		// nn 00 00 00 - Little endian UTF-32
+		// nn 00 -- -- - Little endian UTF-16
+		if (uniChar [1] != 0) return kXMP_EncodeUTF8;
+		if ((length < 4) || (uniChar [2] != 0)) return kXMP_EncodeUTF16Little;
+		return kXMP_EncodeUTF32Little;
+		}
+	else
+		{
+		// EF BB BF -- - UTF-8
+		// FE FF -- -- - Big endian UTF-16
+		// FF FE 00 00 - Little endian UTF-32
+		// FF FE -- -- - Little endian UTF-16
+		if (uniChar [0] == 0xEF) return kXMP_EncodeUTF8;
+		if (uniChar [0] == 0xFE) return kXMP_EncodeUTF16Big;
+		if ((length < 4) || (uniChar [2] != 0)) return kXMP_EncodeUTF16Little;
+		return kXMP_EncodeUTF32Little;
+		}
+
+	}
+
+static bool ValidateXMLNestingDepth (const char *buffer,
+									 uint32 count,
+									 uint32 maxDepth)
+	{
+
+	if (!buffer || count == 0)
+		{
+		return true;
+		}
+
+	// Buffer length is 'count' in bytes (matching xmpSize in XMPMeta::ParseFromBuffer).
+	// Determine character encoding and step size in bytes matching XMPCore.
+	const XMP_OptionBits encoding = DetermineInputEncoding ((const uint8 *) buffer, count);
+
+	uint32 step = 1;
+	if (encoding == kXMP_EncodeUTF16Big || encoding == kXMP_EncodeUTF16Little)
+		{
+		step = 2;
+		}
+	else if (encoding == kXMP_EncodeUTF32Big || encoding == kXMP_EncodeUTF32Little)
+		{
+		step = 4;
+		}
+
+	auto getChar = [buffer, count, step, encoding] (uint32 offset) -> int32
+		{
+		if (offset + step > count)
+			{
+			return -1;
+			}
+		if (step == 1)
+			{
+			return (uint8) buffer [offset];
+			}
+		if (step == 2)
+			{
+			if (encoding == kXMP_EncodeUTF16Little)
+				{
+				return ((uint8) buffer [offset]) | (((uint8) buffer [offset + 1]) << 8);
+				}
+			return (((uint8) buffer [offset]) << 8) | ((uint8) buffer [offset + 1]);
+			}
+		// step == 4 (UTF-32)
+		if (encoding == kXMP_EncodeUTF32Little)
+			{
+			return ((uint8) buffer [offset]) |
+				   (((uint8) buffer [offset + 1]) << 8) |
+				   (((uint8) buffer [offset + 2]) << 16) |
+				   (((uint8) buffer [offset + 3]) << 24);
+			}
+		return (((uint8) buffer [offset]) << 24) |
+			   (((uint8) buffer [offset + 1]) << 16) |
+			   (((uint8) buffer [offset + 2]) << 8) |
+			   ((uint8) buffer [offset + 3]);
+		};
+
+	uint32 depth = 0;
+	uint32 cur = 0;
+
+	while (cur < count)
+		{
+		int32 ch = getChar (cur);
+		if (ch != '<')
+			{
+			cur += step;
+			continue;
+			}
+
+		int32 ch1 = getChar (cur + step);
+
+		// Comment <!-- ... --> or CDATA <![CDATA[ ... ]]> or declaration <! ... >
+		if (ch1 == '!')
+			{
+			if (getChar (cur + 2 * step) == '-' && getChar (cur + 3 * step) == '-')
+				{
+				cur += 4 * step;
+				while (cur < count)
+					{
+					if (getChar (cur) == '-' && getChar (cur + step) == '-' && getChar (cur + 2 * step) == '>')
+						{
+						cur += 3 * step;
+						break;
+						}
+					cur += step;
+					}
+				continue;
+				}
+
+			// CDATA: <![CDATA[ ... ]]>
+			const char kCdataSig [] = "![CDATA[";
+			bool isCdata = true;
+			for (uint32 k = 0; k < 8; ++k)
+				{
+				if (getChar (cur + (k + 1) * step) != (int32) (uint8) kCdataSig [k])
+					{
+					isCdata = false;
+					break;
+					}
+				}
+			if (isCdata)
+				{
+				cur += 9 * step;
+				while (cur < count)
+					{
+					if (getChar (cur) == ']' && getChar (cur + step) == ']' && getChar (cur + 2 * step) == '>')
+						{
+						cur += 3 * step;
+						break;
+						}
+					cur += step;
+					}
+				continue;
+				}
+
+			// Generic <! ... >
+			cur += 2 * step;
+			while (cur < count && getChar (cur) != '>')
+				{
+				cur += step;
+				}
+			if (cur < count)
+				{
+				cur += step;
+				}
+			continue;
+			}
+
+		// Processing instruction <? ... ?> (e.g. <?xpacket ... ?>)
+		if (ch1 == '?')
+			{
+			cur += 2 * step;
+			while (cur < count)
+				{
+				if (getChar (cur) == '?' && getChar (cur + step) == '>')
+					{
+					cur += 2 * step;
+					break;
+					}
+				cur += step;
+				}
+			continue;
+			}
+
+		// Closing tag </tag>
+		// Matches ExpatAdapter::EndElementHandler decrementing elemNesting
+		if (ch1 == '/')
+			{
+			if (depth > 0)
+				{
+				depth--;
+				}
+			cur += 2 * step;
+			while (cur < count && getChar (cur) != '>')
+				{
+				cur += step;
+				}
+			if (cur < count)
+				{
+				cur += step;
+				}
+			continue;
+			}
+
+		// Opening tag <tag ...> or <tag ... />
+		cur += step;
+		int32 inQuote = 0;
+		bool isSelfClosing = false;
+
+		while (cur < count)
+			{
+			int32 c = getChar (cur);
+			if (c < 0)
+				{
+				break;
+				}
+			if (inQuote != 0)
+				{
+				if (c == inQuote)
+					{
+					inQuote = 0;
+					}
+				}
+			else if (c == '"' || c == '\'')
+				{
+				inQuote = c;
+				}
+			else if (c == '>')
+				{
+				// Check if the preceding non-whitespace character was '/'
+				int32 p = (int32) cur - (int32) step;
+				while (p >= 0)
+					{
+					int32 pc = getChar ((uint32) p);
+					if (pc == ' ' || pc == '\t' || pc == '\r' || pc == '\n')
+						{
+						p -= (int32) step;
+						}
+					else
+						{
+						break;
+						}
+					}
+				if (p >= 0 && getChar ((uint32) p) == '/')
+					{
+					isSelfClosing = true;
+					}
+				cur += step;
+				break;
+				}
+			cur += step;
+			}
+
+		// Opening tags that are not self-closing increment depth
+		// (matches ExpatAdapter::StartElementHandler incrementing elemNesting)
+		if (!isSelfClosing)
+			{
+			depth++;
+			if (depth > maxDepth)
+				{
+				return false;
+				}
+			}
+		}
+
+	return true;
+
+	}
+// END GOOGLE MODIFICATION
+
+/******************************************************************************/
+
 void dng_xmp_sdk::Parse (dng_host &host,
 						 const char *buffer,
 						 uint32 count)
 	{
 	
+// BEGIN GOOGLE MODIFICATION
+	static const uint32 kMaxXMLNestingDepth = 64;
+	if (!ValidateXMLNestingDepth (buffer, count, kMaxXMLNestingDepth))
+		{
+		ThrowBadFormat ("XMP nesting depth exceeded");
+		}
+// END GOOGLE MODIFICATION
+
 	MakeMeta ();
 
 	try
